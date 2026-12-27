@@ -282,3 +282,86 @@ class GyroDiffusionModel(nn.Module):
         else:
             h = self.out_norm(h)
         return self.out_proj(h)
+
+
+class SudokuGyroModel(nn.Module):
+    """81-cell Sudoku diffusion block conditioned on noise level sigma.
+
+    Returns ``(pred_emb, digit_logits)`` where ``pred_emb`` predicts the clean
+    target digit embedding ``e0`` and ``digit_logits`` has shape ``(B, 81, 9)``
+    corresponding to digits ``1..9``.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 256,
+        layers_per_block: int = 4,
+        heads: int = 8,
+        mlp_ratio: float = 4.0,
+        manifold: Manifold = "hypersphere",
+        dropout: float = 0.0,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if manifold not in ("euclidean", "hypersphere"):
+            raise ValueError(
+                f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
+            )
+        self.d_model = d_model
+        self.layers_per_block = layers_per_block
+        self.heads = heads
+        self.manifold = manifold
+        self.eps = eps
+
+        self.digit_emb = nn.Embedding(10, d_model)
+        nn.init.normal_(self.digit_emb.weight, std=0.02)
+        self.pos_emb = nn.Parameter(torch.randn(1, 81, d_model) * 0.02)
+        self.clue_type_emb = nn.Embedding(2, d_model)
+        self.in_proj = nn.Linear(d_model, d_model)
+        self.sigma_embed = TimestepEmbedder(d_model)
+        self.blocks = nn.ModuleList(
+            [
+                GyroBlock(
+                    dim=d_model,
+                    num_heads=heads,
+                    mlp_ratio=mlp_ratio,
+                    manifold=manifold,
+                    dropout=dropout,
+                    eps=eps,
+                )
+                for _ in range(layers_per_block)
+            ]
+        )
+        self.out_norm = RMSNorm(d_model, eps=eps) if manifold == "euclidean" else None
+        self.denoise_head = nn.Linear(d_model, d_model)
+        self.digit_head = nn.Linear(d_model, 9)
+
+    def embed_digits(self, digits: torch.Tensor) -> torch.Tensor:
+        """Embed digit IDs ``0..9`` into model space (unit-norm on hypersphere)."""
+        emb = self.digit_emb(digits)
+        if self.manifold == "hypersphere":
+            emb = l2_norm(emb, dim=-1, eps=self.eps)
+        return emb
+
+    def forward(
+        self,
+        z_t: torch.Tensor,
+        sigma: torch.Tensor,
+        clue_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.in_proj(z_t) + self.pos_emb + self.clue_type_emb(clue_mask.long())
+        if self.manifold == "hypersphere":
+            h = l2_norm(h, dim=-1, eps=self.eps)
+        cond = self.sigma_embed(sigma)
+        for block in self.blocks:
+            h = block(h, cond)
+        if self.manifold == "hypersphere":
+            h = l2_norm(h, dim=-1, eps=self.eps)
+        else:
+            h = self.out_norm(h)
+        pred_emb = self.denoise_head(h)
+        if self.manifold == "hypersphere":
+            pred_emb = l2_norm(pred_emb, dim=-1, eps=self.eps)
+        logits = self.digit_head(h)
+        return pred_emb, logits
+
