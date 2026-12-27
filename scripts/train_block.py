@@ -21,7 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.blocks import GyroDiffusionModel, SudokuGyroModel  # noqa: E402
 from src.data_sudoku import build_sudoku_dataset  # noqa: E402
-from src.geometry import l2_norm  # noqa: E402
+from src.geometry import corrupt_state, l2_norm  # noqa: E402
 from src.schedule import NoiseBandSchedule  # noqa: E402
 
 
@@ -126,12 +126,22 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.reset_peak_memory_stats()
 
     output_dir = args.output_dir if args.output_dir is not None else default_output_dir()
-    schedule = NoiseBandSchedule(
-        num_blocks=args.num_blocks,
-        overlap=args.overlap,
-        sigma_min=args.sigma_min,
-        sigma_max=args.sigma_max,
-    )
+    if args.task == "sudoku":
+        schedule = NoiseBandSchedule(
+            num_blocks=args.num_blocks,
+            overlap=args.overlap,
+            sigma_min=0.0,
+            sigma_max=1.0,
+            schedule_type="linear",
+        )
+    else:
+        schedule = NoiseBandSchedule(
+            num_blocks=args.num_blocks,
+            overlap=args.overlap,
+            sigma_min=args.sigma_min,
+            sigma_max=args.sigma_max,
+            schedule_type="log_uniform",
+        )
     band = schedule.get_band(args.block_id)
 
     if args.smoke_test:
@@ -206,20 +216,20 @@ def main(argv: list[str] | None = None) -> int:
             y = batch["y"].to(device)  # (B, 81) in 1..9
             clue_mask = batch["clue_mask"].to(device)  # (B, 81) bool
             bsz = x.size(0)
-            sigma = schedule.sample_sigma(args.block_id, (bsz,), generator=gen).to(device)
+            t_flow = schedule.sample_sigma(args.block_id, (bsz,), generator=gen).to(
+                device
+            )
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
-                # Clean target and clue embeddings.
+                # Frozen orthonormal codebook embeddings (unit norm).
                 e0 = model.embed_digits(y)  # type: ignore[attr-defined]
                 e_clue = model.embed_digits(x)  # type: ignore[attr-defined]
-                noise = torch.randn_like(e0)
-                noisy_e = e0 + sigma.view(bsz, 1, 1) * noise
-                if args.manifold == "hypersphere":
-                    noisy_e = l2_norm(noisy_e, dim=-1)
+                eps = l2_norm(torch.randn_like(e0), dim=-1)
+                noisy_e = corrupt_state(e0, eps, t_flow, manifold=args.manifold, dim=-1)
                 # Keep clue cells strictly uncorrupted.
                 z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, noisy_e)
 
-                pred_emb, logits = model(z_t, sigma, clue_mask)
+                pred_emb, logits = model(z_t, t_flow, clue_mask)
                 non_clue = ~clue_mask
 
                 if non_clue.any():
@@ -282,13 +292,14 @@ def main(argv: list[str] | None = None) -> int:
     atomic_save(
         {
             "task": args.task,
+            "schedule_type": schedule.schedule_type,
             "block_id": args.block_id,
             "num_blocks": args.num_blocks,
             "overlap": args.overlap,
             "manifold": args.manifold,
             "seed": args.seed,
-            "sigma_min": args.sigma_min,
-            "sigma_max": args.sigma_max,
+            "sigma_min": schedule.sigma_min,
+            "sigma_max": schedule.sigma_max,
             "sigma_band": (band.sigma_low, band.sigma_high),
             "d_model": d_model,
             "layers_per_block": layers_per_block,

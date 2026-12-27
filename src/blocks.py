@@ -307,15 +307,35 @@ class SudokuGyroModel(nn.Module):
             raise ValueError(
                 f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
             )
+        if d_model < 10:
+            raise ValueError(
+                f"d_model must be >= 10 for orthonormal 10-digit codebook, got {d_model}"
+            )
         self.d_model = d_model
         self.layers_per_block = layers_per_block
         self.heads = heads
         self.manifold = manifold
         self.eps = eps
 
-        self.digit_emb = nn.Embedding(10, d_model)
-        nn.init.normal_(self.digit_emb.weight, std=0.02)
+        # Deterministic frozen orthonormal codebook shared across all blocks & manifolds.
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        raw = torch.randn(d_model, 10, generator=gen, dtype=torch.float32)
+        q, _ = torch.linalg.qr(raw, mode="reduced")
+        codebook = q.T.contiguous()  # (10, d_model), rows mutually orthogonal unit vectors
+        self.register_buffer("digit_codebook", codebook)
+
+        # Learned 2D Sudoku structural embeddings summed with cell position embedding.
         self.pos_emb = nn.Parameter(torch.randn(1, 81, d_model) * 0.02)
+        self.row_emb = nn.Embedding(9, d_model)
+        self.col_emb = nn.Embedding(9, d_model)
+        self.box_emb = nn.Embedding(9, d_model)
+        row_ids = torch.arange(81, dtype=torch.long) // 9
+        col_ids = torch.arange(81, dtype=torch.long) % 9
+        box_ids = (row_ids // 3) * 3 + (col_ids // 3)
+        self.register_buffer("row_ids", row_ids, persistent=False)
+        self.register_buffer("col_ids", col_ids, persistent=False)
+        self.register_buffer("box_ids", box_ids, persistent=False)
+
         self.clue_type_emb = nn.Embedding(2, d_model)
         self.in_proj = nn.Linear(d_model, d_model)
         self.sigma_embed = TimestepEmbedder(d_model)
@@ -337,11 +357,8 @@ class SudokuGyroModel(nn.Module):
         self.digit_head = nn.Linear(d_model, 9)
 
     def embed_digits(self, digits: torch.Tensor) -> torch.Tensor:
-        """Embed digit IDs ``0..9`` into model space (unit-norm on hypersphere)."""
-        emb = self.digit_emb(digits)
-        if self.manifold == "hypersphere":
-            emb = l2_norm(emb, dim=-1, eps=self.eps)
-        return emb
+        """Look up unit-norm vectors from the frozen orthonormal codebook."""
+        return F.embedding(digits, self.digit_codebook)
 
     def forward(
         self,
@@ -349,7 +366,13 @@ class SudokuGyroModel(nn.Module):
         sigma: torch.Tensor,
         clue_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        h = self.in_proj(z_t) + self.pos_emb + self.clue_type_emb(clue_mask.long())
+        struct_emb = (
+            self.pos_emb
+            + self.row_emb(self.row_ids).unsqueeze(0)
+            + self.col_emb(self.col_ids).unsqueeze(0)
+            + self.box_emb(self.box_ids).unsqueeze(0)
+        )
+        h = self.in_proj(z_t) + struct_emb + self.clue_type_emb(clue_mask.long())
         if self.manifold == "hypersphere":
             h = l2_norm(h, dim=-1, eps=self.eps)
         cond = self.sigma_embed(sigma)

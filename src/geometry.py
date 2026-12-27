@@ -69,3 +69,35 @@ def lerp_retract(
         a = float(alpha)
     blended = (1.0 - a) * x_fp32 + a * t_fp32
     return l2_norm(blended, dim=dim, eps=eps).to(orig_dtype)
+
+
+def corrupt_state(
+    e0: torch.Tensor,
+    eps: torch.Tensor,
+    t: float | torch.Tensor,
+    manifold: str = "hypersphere",
+    dim: int = -1,
+    norm_eps: float = 1e-6,
+) -> torch.Tensor:
+    """Interpolate clean embedding ``e0`` toward unit-norm noise ``eps`` at time ``t in [0, 1]``.
+
+    - ``t = 0`` recovers ``e0`` (clean)
+    - ``t = 1`` recovers ``l2_norm(eps)`` (pure unit-norm noise)
+    - On ``hypersphere``, uses FP32 LERP-retraction; on ``euclidean``, uses linear interpolation.
+    """
+    orig_dtype = e0.dtype
+    e0_fp32 = e0.float()
+    eps_unit = l2_norm(eps.float(), dim=dim, eps=norm_eps)
+    if isinstance(t, torch.Tensor):
+        t_fp32 = t.float()
+        while t_fp32.ndim < e0_fp32.ndim:
+            t_fp32 = t_fp32.unsqueeze(-1)
+    else:
+        t_fp32 = float(t)
+
+    if manifold == "hypersphere":
+        return lerp_retract(e0_fp32, eps_unit, t_fp32, dim=dim, eps=norm_eps).to(
+            orig_dtype
+        )
+    return ((1.0 - t_fp32) * e0_fp32 + t_fp32 * eps_unit).to(orig_dtype)
+

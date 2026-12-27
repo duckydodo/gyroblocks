@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.blocks import SudokuGyroModel  # noqa: E402
 from src.data_sudoku import (  # noqa: E402
     augment_sudoku,
     build_sudoku_dataset,
@@ -22,6 +23,50 @@ from src.data_sudoku import (  # noqa: E402
     generate_synthetic_sudoku_pairs,
     is_valid_sudoku_solution,
 )
+from src.geometry import corrupt_state, l2_norm  # noqa: E402
+from src.schedule import NoiseBandSchedule  # noqa: E402
+
+
+def test_frozen_orthonormal_codebook_shared_across_models() -> None:
+    torch.manual_seed(11)
+    m_euc = SudokuGyroModel(d_model=64, layers_per_block=1, heads=4, manifold="euclidean")
+    torch.manual_seed(999)
+    m_hyp = SudokuGyroModel(d_model=64, layers_per_block=1, heads=4, manifold="hypersphere")
+
+    cb1 = m_euc.digit_codebook
+    cb2 = m_hyp.digit_codebook
+    assert cb1.shape == (10, 64)
+    assert not cb1.requires_grad
+    assert not cb2.requires_grad
+    assert torch.equal(cb1, cb2)
+
+    gram = cb1 @ cb1.T
+    eye = torch.eye(10, dtype=gram.dtype)
+    assert torch.allclose(gram, eye, atol=1e-5)
+
+
+@pytest.mark.parametrize("manifold", ["euclidean", "hypersphere"])
+def test_corrupt_state_endpoints_and_linear_schedule(manifold: str) -> None:
+    model = SudokuGyroModel(d_model=32, layers_per_block=1, heads=4, manifold=manifold)
+    digits = torch.randint(1, 10, (2, 81))
+    e0 = model.embed_digits(digits)
+    eps = l2_norm(torch.randn_like(e0), dim=-1)
+
+    z0 = corrupt_state(e0, eps, 0.0, manifold=manifold)
+    z1 = corrupt_state(e0, eps, 1.0, manifold=manifold)
+    assert torch.allclose(z0, e0, atol=1e-5)
+    assert torch.allclose(z1, eps, atol=1e-5)
+    assert torch.all((z1.norm(dim=-1) - 1.0).abs() < 1e-5)
+
+    sched = NoiseBandSchedule(
+        num_blocks=2, overlap=0.1, sigma_min=0.0, sigma_max=1.0, schedule_type="linear"
+    )
+    b0 = sched.get_band(0)
+    b1 = sched.get_band(1)
+    assert b0.sigma_low == pytest.approx(0.0, abs=1e-6)
+    assert b0.sigma_high == pytest.approx(0.6, abs=1e-6)
+    assert b1.sigma_low == pytest.approx(0.4, abs=1e-6)
+    assert b1.sigma_high == pytest.approx(1.0, abs=1e-6)
 
 
 def test_symmetry_augmentation_preserves_validity_and_clues() -> None:

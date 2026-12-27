@@ -68,11 +68,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _select_block_id(sigma_val: float, schedule: NoiseBandSchedule) -> int:
-    """Select the block whose base quantile interval owns ``sigma_val``."""
+def _select_block_id(val: float, schedule: NoiseBandSchedule) -> int:
+    """Select the block whose base interval owns ``val``."""
+    if schedule.schedule_type == "linear":
+        q = min(max(val, 0.0), 1.0 - 1e-12)
+        return min(schedule.num_blocks - 1, int(q * schedule.num_blocks))
     log_min = math.log(schedule.sigma_min)
     log_max = math.log(schedule.sigma_max)
-    q = (math.log(max(sigma_val, schedule.sigma_min)) - log_min) / (log_max - log_min)
+    q = (math.log(max(val, schedule.sigma_min)) - log_min) / (log_max - log_min)
     q = min(max(q, 0.0), 1.0 - 1e-12)
     return min(schedule.num_blocks - 1, int(q * schedule.num_blocks))
 
@@ -99,11 +102,15 @@ def _load_blocks(
             meta_ref = payload
 
     assert meta_ref is not None
+    schedule_type = str(meta_ref.get("schedule_type", "linear"))
+    default_min = 0.0 if schedule_type == "linear" else 0.002
+    default_max = 1.0 if schedule_type == "linear" else 80.0
     schedule = NoiseBandSchedule(
         num_blocks=len(models),
         overlap=float(meta_ref.get("overlap", 0.1)),
-        sigma_min=float(meta_ref.get("sigma_min", 0.002)),
-        sigma_max=float(meta_ref.get("sigma_max", 80.0)),
+        sigma_min=float(meta_ref.get("sigma_min", default_min)),
+        sigma_max=float(meta_ref.get("sigma_max", default_max)),
+        schedule_type=schedule_type,
     )
     return models, schedule, str(meta_ref["manifold"])
 
@@ -118,69 +125,87 @@ def _denoise_once(
     num_steps: int,
     generator: torch.Generator,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run K-step Euler/geodesic denoising, returning ``(pred_digits, confidence)``."""
+    """Run K-step flow/geodesic denoising from t=1.0 to t=0.0, clamping clues."""
     device = x.device
     bsz = x.size(0)
     d_model = models[0].d_model
-
-    # Log-spaced noise schedule from sigma_max down to sigma_min.
-    sigmas = torch.exp(
-        torch.linspace(
-            math.log(schedule.sigma_max),
-            math.log(schedule.sigma_min),
-            steps=max(num_steps, 1),
-            device=device,
-            dtype=torch.float32,
-        )
-    )
+    k_steps = max(num_steps, 1)
 
     init_noise = torch.randn(
         (bsz, 81, d_model), generator=generator, device="cpu", dtype=torch.float32
     ).to(device)
-    if manifold == "hypersphere":
-        init_noise = l2_norm(init_noise, dim=-1)
+    init_noise = l2_norm(init_noise, dim=-1)
 
     z_t = init_noise
     last_logits: torch.Tensor | None = None
 
-    for step_idx in range(len(sigmas)):
-        sigma_val = float(sigmas[step_idx].item())
-        block_id = _select_block_id(sigma_val, schedule)
-        block_model = models[block_id]
-        sigma_t = torch.full((bsz,), sigma_val, device=device, dtype=torch.float32)
+    if schedule.schedule_type == "linear":
+        ts = torch.linspace(1.0, 0.0, steps=k_steps + 1, device=device, dtype=torch.float32)
+        for step_idx in range(k_steps):
+            t_k = float(ts[step_idx].item())
+            t_next = float(ts[step_idx + 1].item())
+            block_id = _select_block_id(t_k, schedule)
+            block_model = models[block_id]
+            t_tensor = torch.full((bsz,), t_k, device=device, dtype=torch.float32)
 
-        e_clue = block_model.embed_digits(x)
-        # Strictly clamp clue cells before every step.
-        z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_t)
+            e_clue = block_model.embed_digits(x)
+            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_t)
 
-        pred_emb, logits = block_model(z_t, sigma_t, clue_mask)
-        last_logits = logits
+            pred_e0, logits = block_model(z_t, t_tensor, clue_mask)
+            last_logits = logits
 
-        # Step fraction moves smoothly toward pred_emb (1.0 on final step).
-        if step_idx == len(sigmas) - 1:
-            step_frac = 1.0
-        else:
-            sigma_next = float(sigmas[step_idx + 1].item())
-            step_frac = max(0.05, min(1.0, 1.0 - sigma_next / max(sigma_val, 1e-8)))
+            # z_{t_{k+1}} = interp(e0_hat, z_{t_k}, t_{k+1} / t_k)
+            ratio = (t_next / t_k) if t_k > 0.0 else 0.0
+            if manifold == "hypersphere":
+                z_next = lerp_retract(pred_e0, z_t, ratio, dim=-1)
+            else:
+                z_next = (1.0 - ratio) * pred_e0 + ratio * z_t
 
-        if manifold == "hypersphere":
-            z_next = lerp_retract(z_t, pred_emb, step_frac, dim=-1)
-        else:
-            z_next = (1.0 - step_frac) * z_t + step_frac * pred_emb
+            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_next)
+    else:
+        sigmas = torch.exp(
+            torch.linspace(
+                math.log(schedule.sigma_max),
+                math.log(schedule.sigma_min),
+                steps=k_steps,
+                device=device,
+                dtype=torch.float32,
+            )
+        )
+        for step_idx in range(len(sigmas)):
+            sigma_val = float(sigmas[step_idx].item())
+            block_id = _select_block_id(sigma_val, schedule)
+            block_model = models[block_id]
+            sigma_t = torch.full((bsz,), sigma_val, device=device, dtype=torch.float32)
 
-        # Re-clamp clue cells after every update.
-        z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_next)
+            e_clue = block_model.embed_digits(x)
+            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_t)
+
+            pred_emb, logits = block_model(z_t, sigma_t, clue_mask)
+            last_logits = logits
+
+            if step_idx == len(sigmas) - 1:
+                step_frac = 1.0
+            else:
+                sigma_next = float(sigmas[step_idx + 1].item())
+                step_frac = max(0.05, min(1.0, 1.0 - sigma_next / max(sigma_val, 1e-8)))
+
+            if manifold == "hypersphere":
+                z_next = lerp_retract(z_t, pred_emb, step_frac, dim=-1)
+            else:
+                z_next = (1.0 - step_frac) * z_t + step_frac * pred_emb
+
+            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_next)
 
     assert last_logits is not None
     log_probs = F.log_softmax(last_logits.float(), dim=-1)
     max_lp, argmax_idx = log_probs.max(dim=-1)
     pred_digits = argmax_idx + 1  # 1..9
-    # Keep clue cells exact.
     pred_digits = torch.where(clue_mask, x, pred_digits)
 
     non_clue = (~clue_mask).float()
     denom = non_clue.sum(dim=-1).clamp_min(1.0)
-    confidence = (max_lp * non_clue).sum(dim=-1) / denom  # mean log-prob on blanks
+    confidence = (max_lp * non_clue).sum(dim=-1) / denom
     return pred_digits, confidence
 
 
