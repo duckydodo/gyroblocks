@@ -120,7 +120,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--manifold",
-        choices=["euclidean", "hypersphere"],
+        choices=["euclidean", "hypersphere", "hamilton"],
         default="hypersphere",
         help="Block manifold geometry.",
     )
@@ -264,10 +264,11 @@ def main(argv: list[str] | None = None) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     gen = torch.Generator(device="cpu").manual_seed(args.seed)
     losses: list[float] = []
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     print(
         f"Starting task={args.task} block={args.block_id}/{args.num_blocks} "
-        f"manifold={args.manifold} device={device} amp={amp_dtype} "
+        f"manifold={args.manifold} params={num_params:,} device={device} amp={amp_dtype} "
         f"scaler={use_scaler} steps={steps} d_model={d_model} "
         f"layers={layers_per_block} heads={heads} overlap={overlap} "
         f"corrupt_prob={args.corrupt_prob} "

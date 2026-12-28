@@ -101,3 +101,36 @@ def corrupt_state(
         )
     return ((1.0 - t_fp32) * e0_fp32 + t_fp32 * eps_unit).to(orig_dtype)
 
+
+def normalize_quaternions(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Reshape last dim ``D = 4C`` to ``(..., C, 4)`` and normalize each onto S^3 in FP32."""
+    if x.shape[-1] % 4 != 0:
+        raise ValueError(
+            f"normalize_quaternions requires last dim divisible by 4, got {x.shape[-1]}"
+        )
+    q = x.reshape(*x.shape[:-1], x.shape[-1] // 4, 4)
+    return l2_norm(q, dim=-1, eps=eps)
+
+
+def hamilton_product(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Compute exact quaternion Hamilton product ``p ⊗ q`` in FP32.
+
+    Expects ``p`` and ``q`` with last dimension 4 representing ``(w, x, y, z)``.
+    Preserves unit norm: ``||p ⊗ q||_2 = 1`` when ``||p||_2 = ||q||_2 = 1``.
+    """
+    if p.shape[-1] != 4 or q.shape[-1] != 4:
+        raise ValueError(
+            f"hamilton_product requires last dim == 4, got {p.shape[-1]} and {q.shape[-1]}"
+        )
+    out_dtype = torch.promote_types(p.dtype, q.dtype)
+    p_fp32 = p.float()
+    q_fp32 = q.float()
+    p0, p1, p2, p3 = p_fp32.unbind(dim=-1)
+    q0, q1, q2, q3 = q_fp32.unbind(dim=-1)
+    r0 = p0 * q0 - p1 * q1 - p2 * q2 - p3 * q3
+    r1 = p0 * q1 + p1 * q0 + p2 * q3 - p3 * q2
+    r2 = p0 * q2 - p1 * q3 + p2 * q0 + p3 * q1
+    r3 = p0 * q3 + p1 * q2 - p2 * q1 + p3 * q0
+    return torch.stack((r0, r1, r2, r3), dim=-1).to(out_dtype)
+
+

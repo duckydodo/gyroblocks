@@ -9,9 +9,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.geometry import l2_norm, lerp_retract, proj_tangent
+from src.geometry import (
+    hamilton_product,
+    l2_norm,
+    lerp_retract,
+    normalize_quaternions,
+    proj_tangent,
+)
 
-Manifold = Literal["euclidean", "hypersphere"]
+Manifold = Literal["euclidean", "hypersphere", "hamilton"]
 
 
 class RMSNorm(nn.Module):
@@ -74,6 +80,39 @@ class SwiGLU(nn.Module):
         return self.w_down(h)
 
 
+class HamiltonGatedFFN(nn.Module):
+    """Pure-sphere (S^3)^C Hamilton-product gated FFN (no GELU/SiLU activations).
+
+    Iso-parameter with SwiGLU: ``w_in`` projects ``dim -> 2 * hidden`` and
+    ``w_out`` projects ``hidden -> dim`` (total ``3 * dim * hidden`` weights).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        dropout: float = 0.0,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if hidden_dim % 4 != 0:
+            raise ValueError(
+                f"HamiltonGatedFFN requires hidden_dim divisible by 4, got {hidden_dim}"
+            )
+        self.eps = eps
+        self.w_in = nn.Linear(dim, 2 * hidden_dim, bias=False)
+        self.w_out = nn.Linear(hidden_dim, dim, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        u, v = self.w_in(x).chunk(2, dim=-1)
+        u_q = normalize_quaternions(u, eps=self.eps)
+        v_q = normalize_quaternions(v, eps=self.eps)
+        out = hamilton_product(u_q, v_q).flatten(-2)
+        out = self.dropout(out)
+        return l2_norm(self.w_out(out), dim=-1, eps=self.eps)
+
+
 class MultiHeadSelfAttention(nn.Module):
     """Multi-head self-attention with optional hyperspherical QK normalization."""
 
@@ -106,7 +145,7 @@ class MultiHeadSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        if self.manifold == "hypersphere":
+        if self.manifold in ("hypersphere", "hamilton"):
             q = l2_norm(q, dim=-1, eps=self.eps)
             k = l2_norm(k, dim=-1, eps=self.eps)
             scale = math.sqrt(self.head_dim)
@@ -134,11 +173,12 @@ def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torc
 
 
 class GyroBlock(nn.Module):
-    """Modular Transformer block conditioned on noise level sigma via AdaLN.
+    """Modular Transformer block conditioned on noise level via AdaLN.
 
-    Supports ``manifold="euclidean"`` (standard RMSNorm + AdaLN-Zero residual)
-    and ``manifold="hypersphere"`` (FP32 L2 normalization, tangent projection,
-    and LERP-retraction updates onto the unit sphere S^{d-1}).
+    Supports:
+    - ``manifold="euclidean"``: RMSNorm + AdaLN-Zero residual + SwiGLU.
+    - ``manifold="hypersphere"``: FP32 L2 norm + tangent proj + LERP retraction + SwiGLU.
+    - ``manifold="hamilton"``: FP32 L2 norm + tangent proj + LERP retraction + (S^3)^C Hamilton FFN.
     """
 
     def __init__(
@@ -151,16 +191,17 @@ class GyroBlock(nn.Module):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
-        if manifold not in ("euclidean", "hypersphere"):
+        if manifold not in ("euclidean", "hypersphere", "hamilton"):
             raise ValueError(
-                f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
+                f"manifold must be 'euclidean', 'hypersphere', or 'hamilton', got {manifold!r}"
             )
         self.dim = dim
         self.manifold = manifold
         self.eps = eps
+        self._is_spherical = manifold in ("hypersphere", "hamilton")
 
         hidden_dim = int(dim * mlp_ratio)
-        # Keep hidden_dim multiple of 8 for clean tensor-core alignment.
+        # Multiple of 8 guarantees divisibility by 4 for Hamilton quaternions and tensor cores.
         hidden_dim = max(8, ((hidden_dim + 7) // 8) * 8)
 
         if manifold == "euclidean":
@@ -176,7 +217,12 @@ class GyroBlock(nn.Module):
             dropout=dropout,
             eps=eps,
         )
-        self.mlp = SwiGLU(dim=dim, hidden_dim=hidden_dim, dropout=dropout)
+        if manifold == "hamilton":
+            self.mlp: nn.Module = HamiltonGatedFFN(
+                dim=dim, hidden_dim=hidden_dim, dropout=dropout, eps=eps
+            )
+        else:
+            self.mlp = SwiGLU(dim=dim, hidden_dim=hidden_dim, dropout=dropout)
 
         # AdaLN modulation: 6 vectors (shift, scale, gate) for attn & mlp.
         self.ada_ln = nn.Sequential(
@@ -186,7 +232,7 @@ class GyroBlock(nn.Module):
         nn.init.zeros_(self.ada_ln[-1].weight)
         nn.init.zeros_(self.ada_ln[-1].bias)
 
-        if manifold == "hypersphere":
+        if self._is_spherical:
             # Learnable base retraction step logits (sigmoid(-1.5) ~= 0.18).
             self.alpha_attn_logit = nn.Parameter(torch.full((dim,), -1.5))
             self.alpha_mlp_logit = nn.Parameter(torch.full((dim,), -1.5))
@@ -196,7 +242,7 @@ class GyroBlock(nn.Module):
             self.ada_ln(cond).chunk(6, dim=-1)
         )
 
-        if self.manifold == "hypersphere":
+        if self._is_spherical:
             h = l2_norm(x, dim=-1, eps=self.eps)
 
             # Attention branch with tangent projection + LERP retraction.
@@ -251,6 +297,7 @@ class GyroDiffusionModel(nn.Module):
         super().__init__()
         self.manifold = manifold
         self.eps = eps
+        self._is_spherical = manifold in ("hypersphere", "hamilton")
 
         self.in_proj = nn.Linear(in_dim, dim)
         self.sigma_embed = TimestepEmbedder(dim)
@@ -272,12 +319,12 @@ class GyroDiffusionModel(nn.Module):
 
     def forward(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
         h = self.in_proj(x)
-        if self.manifold == "hypersphere":
+        if self._is_spherical:
             h = l2_norm(h, dim=-1, eps=self.eps)
         cond = self.sigma_embed(sigma)
         for block in self.blocks:
             h = block(h, cond)
-        if self.manifold == "hypersphere":
+        if self._is_spherical:
             h = l2_norm(h, dim=-1, eps=self.eps)
         else:
             h = self.out_norm(h)
@@ -308,15 +355,16 @@ class SudokuGyroModel(nn.Module):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
-        if manifold not in ("euclidean", "hypersphere"):
+        if manifold not in ("euclidean", "hypersphere", "hamilton"):
             raise ValueError(
-                f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
+                f"manifold must be 'euclidean', 'hypersphere', or 'hamilton', got {manifold!r}"
             )
         self.d_model = d_model
         self.layers_per_block = layers_per_block
         self.heads = heads
         self.manifold = manifold
         self.eps = eps
+        self._is_spherical = manifold in ("hypersphere", "hamilton")
 
         # Discrete board token embedding (0 = [MASK], 1..9 = digits).
         self.digit_emb = nn.Embedding(10, d_model)
@@ -373,14 +421,14 @@ class SudokuGyroModel(nn.Module):
             h = h + self.soft_proj(prev_probs.to(h.dtype))
         if h_prev is not None:
             h = h + self.relay_proj(h_prev.to(h.dtype))
-        if self.manifold == "hypersphere":
+        if self._is_spherical:
             h = l2_norm(h, dim=-1, eps=self.eps)
 
         cond = self.sigma_embed(mask_rate)
         for block in self.blocks:
             h = block(h, cond)
 
-        if self.manifold == "hypersphere":
+        if self._is_spherical:
             h_out = l2_norm(h, dim=-1, eps=self.eps)
         else:
             h_out = self.out_norm(h)
