@@ -1,4 +1,4 @@
-"""Single-GPU / CPU trainer for GyroBlocks diffusion blocks (Stage 1 & Sudoku)."""
+"""Single-GPU / CPU trainer for GyroBlocks diffusion blocks (Stage 1 & Sudoku M2.7)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.blocks import GyroDiffusionModel, SudokuGyroModel  # noqa: E402
 from src.data_sudoku import build_sudoku_dataset  # noqa: E402
-from src.geometry import corrupt_state, l2_norm  # noqa: E402
 from src.schedule import NoiseBandSchedule  # noqa: E402
 
 
@@ -86,15 +85,16 @@ def corrupt_input_digits(
     corrupt_prob: float,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Replace ``corrupt_prob`` of blank cells with a random *wrong* digit in ``1..9``.
+    """Replace ``corrupt_prob`` of eligible blank cells with a random *wrong* digit in ``1..9``.
 
-    Clue cells and the clean loss target ``y`` are never modified.
+    Cells where ``clue_mask`` is True (clues or masked cells) and the clean target ``y``
+    are never modified.
     """
     if corrupt_prob <= 0.0:
         return y
-    non_clue = ~clue_mask
+    eligible = ~clue_mask
     u = torch.rand(y.shape, generator=generator, device="cpu").to(y.device)
-    corrupt_mask = non_clue & (u < corrupt_prob)
+    corrupt_mask = eligible & (u < corrupt_prob)
     if not corrupt_mask.any():
         return y
     offset = torch.randint(1, 9, y.shape, generator=generator, device="cpu").to(y.device)
@@ -112,7 +112,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--block_id", type=int, default=0, help="Noise-band block ID.")
     parser.add_argument("--num_blocks", type=int, default=2, help="Total number of blocks B.")
-    parser.add_argument("--overlap", type=float, default=0.1, help="Band overlap gamma.")
+    parser.add_argument(
+        "--overlap",
+        type=float,
+        default=None,
+        help="Band overlap gamma (defaults to 0.05 for sudoku, 0.10 for synthetic).",
+    )
     parser.add_argument(
         "--manifold",
         choices=["euclidean", "hypersphere"],
@@ -141,19 +146,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--heads", type=int, default=8, help="Attention heads.")
     parser.add_argument("--eval_slice", type=int, default=200, help="Eval slice size.")
     parser.add_argument(
-        "--ce_weight", type=float, default=1.0, help="Weight on auxiliary digit CE loss."
+        "--t_min", type=float, default=0.05, help="Min mask rate for Sudoku schedule."
     )
     parser.add_argument(
-        "--t_min", type=float, default=0.20, help="Min flow time for Sudoku schedule."
-    )
-    parser.add_argument(
-        "--t_max", type=float, default=1.00, help="Max flow time for Sudoku schedule."
+        "--t_max", type=float, default=1.00, help="Max mask rate for Sudoku schedule."
     )
     parser.add_argument(
         "--corrupt_prob",
         type=float,
-        default=0.15,
-        help="Prob. of replacing a blank cell's clean input digit with a wrong digit.",
+        default=0.10,
+        help="Prob. of corrupting an unmasked blank cell in Block 0 to a wrong digit.",
+    )
+    parser.add_argument(
+        "--self_cond_prob",
+        type=float,
+        default=0.50,
+        help="Probability of 2-step detached self-conditioning per batch.",
     )
     parser.add_argument("--seq_len", type=int, default=16, help="Seq len (synthetic task).")
     parser.add_argument("--in_dim", type=int, default=32, help="Input dim (synthetic task).")
@@ -184,11 +192,12 @@ def main(argv: list[str] | None = None) -> int:
     if use_cuda:
         torch.cuda.reset_peak_memory_stats()
 
+    overlap = args.overlap if args.overlap is not None else (0.05 if args.task == "sudoku" else 0.1)
     output_dir = args.output_dir if args.output_dir is not None else default_output_dir()
     if args.task == "sudoku":
         schedule = NoiseBandSchedule(
             num_blocks=args.num_blocks,
-            overlap=args.overlap,
+            overlap=overlap,
             sigma_min=args.t_min,
             sigma_max=args.t_max,
             schedule_type="linear",
@@ -196,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         schedule = NoiseBandSchedule(
             num_blocks=args.num_blocks,
-            overlap=args.overlap,
+            overlap=overlap,
             sigma_min=args.sigma_min,
             sigma_max=args.sigma_max,
             schedule_type="log_uniform",
@@ -260,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Starting task={args.task} block={args.block_id}/{args.num_blocks} "
         f"manifold={args.manifold} device={device} amp={amp_dtype} "
         f"scaler={use_scaler} steps={steps} d_model={d_model} "
-        f"layers={layers_per_block} heads={heads} "
+        f"layers={layers_per_block} heads={heads} overlap={overlap} "
         f"corrupt_prob={args.corrupt_prob} "
         f"band=[{band.sigma_low:.4f}, {band.sigma_high:.4f}]"
     )
@@ -280,50 +289,62 @@ def main(argv: list[str] | None = None) -> int:
             y = batch["y"].to(device)  # (B, 81) in 1..9
             clue_mask = batch["clue_mask"].to(device)  # (B, 81) bool
             bsz = x.size(0)
-            t_flow = schedule.sample_sigma(args.block_id, (bsz,), generator=gen).to(
+            mask_rate = schedule.sample_sigma(args.block_id, (bsz,), generator=gen).to(
                 device
             )
 
-            # Conflict-correction training: corrupt input digits only, never targets.
-            y_in = corrupt_input_digits(
-                y, clue_mask, corrupt_prob=args.corrupt_prob, generator=gen
+            # Mask each blank cell independently with probability mask_rate (0 = [MASK]).
+            u_mask = torch.rand(y.shape, generator=gen, device="cpu").to(device)
+            is_masked = (~clue_mask) & (u_mask < mask_rate.view(bsz, 1))
+            tokens = torch.where(is_masked, torch.zeros_like(y), y)
+
+            # For Block 0, randomly corrupt unmasked blank cells to wrong digits 1..9.
+            if args.block_id == 0 and args.corrupt_prob > 0.0:
+                tokens = corrupt_input_digits(
+                    tokens,
+                    clue_mask | is_masked,
+                    corrupt_prob=args.corrupt_prob,
+                    generator=gen,
+                )
+            # Ensure clue cells are strictly untouched.
+            tokens = torch.where(clue_mask, x, tokens)
+
+            # 2-step detached self-conditioning with 50% probability.
+            use_self_cond = (
+                torch.rand(1, generator=gen).item() < args.self_cond_prob
             )
+            h_prev = None
+            prev_probs = None
+            if use_self_cond:
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
+                        logits_0, h_0 = model(
+                            tokens, mask_rate, clue_mask, h_prev=None, prev_probs=None
+                        )
+                prev_probs = F.softmax(logits_0.detach().float(), dim=-1)
+                clue_oh = F.one_hot((x.clamp_min(1) - 1).long(), num_classes=9).float()
+                prev_probs = torch.where(clue_mask.unsqueeze(-1), clue_oh, prev_probs)
+                h_prev = h_0.detach()
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
-                # Frozen 9D one-hot S^8 codebook embeddings (row 0 = zeros).
-                e0 = model.embed_digits(y)  # type: ignore[attr-defined]
-                e0_in = model.embed_digits(y_in)  # type: ignore[attr-defined]
-                e_clue = model.embed_digits(x)  # type: ignore[attr-defined]
-                eps = l2_norm(torch.randn_like(e0_in), dim=-1)
-                noisy_e = corrupt_state(e0_in, eps, t_flow, manifold=args.manifold, dim=-1)
-                # Keep clue cells strictly uncorrupted.
-                z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, noisy_e)
+                logits, _ = model(
+                    tokens,
+                    mask_rate,
+                    clue_mask,
+                    h_prev=h_prev,
+                    prev_probs=prev_probs,
+                )
 
-                pred_emb, logits = model(z_t, t_flow, clue_mask)
-                non_clue = ~clue_mask
+            non_clue = ~clue_mask
+            if non_clue.any():
+                loss = F.cross_entropy(
+                    logits[non_clue].float(),
+                    (y[non_clue] - 1).long(),
+                )
+            else:
+                loss = logits.float().sum() * 0.0
 
-                if non_clue.any():
-                    if args.manifold == "hypersphere":
-                        cos_sim = (pred_emb.float() * e0.float()).sum(dim=-1)
-                        denoise_loss = (1.0 - cos_sim)[non_clue].mean()
-                    else:
-                        mse_per_cell = (pred_emb.float() - e0.float()).pow(2).mean(dim=-1)
-                        denoise_loss = mse_per_cell[non_clue].mean()
-
-                    ce_loss = F.cross_entropy(
-                        logits[non_clue].float(),
-                        (y[non_clue] - 1).long(),
-                    )
-                else:
-                    denoise_loss = pred_emb.float().sum() * 0.0
-                    ce_loss = logits.float().sum() * 0.0
-
-                loss = denoise_loss + args.ce_weight * ce_loss
-
-            extra_log = (
-                f" | denoise={float(denoise_loss.detach()):.4f}"
-                f" | ce={float(ce_loss.detach()):.4f}"
-            )
+            extra_log = f" | sc={int(use_self_cond)}"
         else:
             x0 = torch.randn(batch_size, seq_len, in_dim, generator=gen).to(device)
             noise = torch.randn(batch_size, seq_len, in_dim, generator=gen).to(device)
@@ -361,12 +382,12 @@ def main(argv: list[str] | None = None) -> int:
     atomic_save(
         {
             "task": args.task,
+            "mode": "masked_discrete_relay" if args.task == "sudoku" else "synthetic",
             "schedule_type": schedule.schedule_type,
-            "d_latent": 9 if args.task == "sudoku" else in_dim,
             "corrupt_prob": args.corrupt_prob if args.task == "sudoku" else 0.0,
             "block_id": args.block_id,
             "num_blocks": args.num_blocks,
-            "overlap": args.overlap,
+            "overlap": overlap,
             "manifold": args.manifold,
             "seed": args.seed,
             "sigma_min": schedule.sigma_min,

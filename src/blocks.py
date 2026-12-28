@@ -285,12 +285,16 @@ class GyroDiffusionModel(nn.Module):
 
 
 class SudokuGyroModel(nn.Module):
-    """81-cell Sudoku diffusion block conditioned on noise level t.
+    """81-cell Sudoku discrete masked-diffusion block with persistent relay state.
 
-    Diffuses a 9D latent state on S^8 (one-hot unit vectors for digits 1..9,
-    zero vector for blank 0) while keeping the internal Transformer trunk at
-    ``d_model``. Returns ``(pred_emb, digit_logits)`` of shapes ``(B, 81, 9)``
-    and ``(B, 81, 9)``.
+    Inputs:
+        tokens: ``(B, 81)`` integer board with ``0 = [MASK]`` and ``1..9 = digits``.
+        mask_rate: ``(B,)`` fraction of masked blank cells in ``[0, 1]``.
+        clue_mask: ``(B, 81)`` boolean mask marking immutable given clues.
+        h_prev: optional ``(B, 81, d_model)`` persistent trunk relay state.
+        prev_probs: optional ``(B, 81, 9)`` soft digit probabilities from previous step.
+
+    Returns ``(logits, h_out)`` of shapes ``(B, 81, 9)`` and ``(B, 81, d_model)``.
     """
 
     def __init__(
@@ -308,18 +312,17 @@ class SudokuGyroModel(nn.Module):
             raise ValueError(
                 f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
             )
-        self.d_latent = 9
         self.d_model = d_model
         self.layers_per_block = layers_per_block
         self.heads = heads
         self.manifold = manifold
         self.eps = eps
 
-        # Deterministic frozen 9D one-hot codebook on S^8: row 0 is blank (zeros),
-        # rows 1..9 are mutually orthogonal unit basis vectors.
-        codebook = torch.zeros(10, self.d_latent, dtype=torch.float32)
-        codebook[1:] = torch.eye(self.d_latent, dtype=torch.float32)
-        self.register_buffer("digit_codebook", codebook)
+        # Discrete board token embedding (0 = [MASK], 1..9 = digits).
+        self.digit_emb = nn.Embedding(10, d_model)
+        # Soft previous-step probability projection and persistent relay projection.
+        self.soft_proj = nn.Linear(9, d_model)
+        self.relay_proj = nn.Linear(d_model, d_model)
 
         # Learned 2D Sudoku structural embeddings summed with cell position embedding.
         self.pos_emb = nn.Parameter(torch.randn(1, 81, d_model) * 0.02)
@@ -334,7 +337,6 @@ class SudokuGyroModel(nn.Module):
         self.register_buffer("box_ids", box_ids, persistent=False)
 
         self.clue_type_emb = nn.Embedding(2, d_model)
-        self.in_proj = nn.Linear(self.d_latent, d_model)
         self.sigma_embed = TimestepEmbedder(d_model)
         self.blocks = nn.ModuleList(
             [
@@ -350,18 +352,15 @@ class SudokuGyroModel(nn.Module):
             ]
         )
         self.out_norm = RMSNorm(d_model, eps=eps) if manifold == "euclidean" else None
-        self.denoise_head = nn.Linear(d_model, self.d_latent)
         self.digit_head = nn.Linear(d_model, 9)
-
-    def embed_digits(self, digits: torch.Tensor) -> torch.Tensor:
-        """Look up 9D one-hot S^8 vectors (zeros for blank 0) from frozen codebook."""
-        return F.embedding(digits, self.digit_codebook)
 
     def forward(
         self,
-        z_t: torch.Tensor,
-        sigma: torch.Tensor,
+        tokens: torch.Tensor,
+        mask_rate: torch.Tensor,
         clue_mask: torch.Tensor,
+        h_prev: torch.Tensor | None = None,
+        prev_probs: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         struct_emb = (
             self.pos_emb
@@ -369,19 +368,22 @@ class SudokuGyroModel(nn.Module):
             + self.col_emb(self.col_ids).unsqueeze(0)
             + self.box_emb(self.box_ids).unsqueeze(0)
         )
-        h = self.in_proj(z_t) + struct_emb + self.clue_type_emb(clue_mask.long())
+        h = self.digit_emb(tokens) + struct_emb + self.clue_type_emb(clue_mask.long())
+        if prev_probs is not None:
+            h = h + self.soft_proj(prev_probs.to(h.dtype))
+        if h_prev is not None:
+            h = h + self.relay_proj(h_prev.to(h.dtype))
         if self.manifold == "hypersphere":
             h = l2_norm(h, dim=-1, eps=self.eps)
-        cond = self.sigma_embed(sigma)
+
+        cond = self.sigma_embed(mask_rate)
         for block in self.blocks:
             h = block(h, cond)
+
         if self.manifold == "hypersphere":
-            h = l2_norm(h, dim=-1, eps=self.eps)
+            h_out = l2_norm(h, dim=-1, eps=self.eps)
         else:
-            h = self.out_norm(h)
-        pred_emb = self.denoise_head(h)
-        if self.manifold == "hypersphere":
-            pred_emb = l2_norm(pred_emb, dim=-1, eps=self.eps)
-        logits = self.digit_head(h)
-        return pred_emb, logits
+            h_out = self.out_norm(h)
+        logits = self.digit_head(h_out)
+        return logits, h_out
 

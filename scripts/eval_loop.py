@@ -1,11 +1,10 @@
-"""Looped K-step Euler/geodesic evaluator for block-wise Sudoku diffusion models."""
+"""Iterative masked-diffusion evaluator with persistent spherical relay state (M2.7)."""
 
 from __future__ import annotations
 
 import argparse
 import gc
 import json
-import math
 import sys
 from pathlib import Path
 
@@ -19,12 +18,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.blocks import SudokuGyroModel  # noqa: E402
 from src.data_sudoku import build_sudoku_dataset, count_violations  # noqa: E402
-from src.geometry import l2_norm, lerp_retract  # noqa: E402
-from src.schedule import NoiseBandSchedule  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate saved Sudoku GyroBlocks checkpoints.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate saved Sudoku GyroBlocks checkpoints (Milestone 2.7)."
+    )
     parser.add_argument(
         "--checkpoint_dir",
         type=Path,
@@ -45,12 +44,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="hypersphere",
     )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--num_steps", type=int, default=32, help="Denoising steps K.")
+    parser.add_argument("--num_steps", type=int, default=32, help="Unmasking steps K.")
     parser.add_argument(
         "--num_samples",
         type=int,
         default=1,
-        help="Number of samples per puzzle for confidence voting (e.g. 1, 8, 16).",
+        help="Number of samples per puzzle for multi-sample confidence voting.",
+    )
+    parser.add_argument(
+        "--gumbel_temp",
+        type=float,
+        default=0.5,
+        help="Gumbel noise temperature used when num_samples > 1.",
     )
     parser.add_argument("--eval_slice", type=int, default=200)
     parser.add_argument("--batch_size", type=int, default=16)
@@ -68,152 +73,121 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _select_block_id(val: float, schedule: NoiseBandSchedule) -> int:
-    """Select the block whose base interval owns ``val``."""
-    if schedule.schedule_type == "linear":
-        span = max(schedule.sigma_max - schedule.sigma_min, 1e-12)
-        q = min(max((val - schedule.sigma_min) / span, 0.0), 1.0 - 1e-12)
-        return min(schedule.num_blocks - 1, int(q * schedule.num_blocks))
-    log_min = math.log(schedule.sigma_min)
-    log_max = math.log(schedule.sigma_max)
-    q = (math.log(max(val, schedule.sigma_min)) - log_min) / (log_max - log_min)
-    q = min(max(q, 0.0), 1.0 - 1e-12)
-    return min(schedule.num_blocks - 1, int(q * schedule.num_blocks))
-
-
 def _load_blocks(
     ckpt_paths: list[Path], device: torch.device
-) -> tuple[list[SudokuGyroModel], NoiseBandSchedule, str]:
+) -> tuple[list[SudokuGyroModel], str]:
     models: list[SudokuGyroModel] = []
-    meta_ref: dict | None = None
+    manifold = "hypersphere"
     for path in ckpt_paths:
         if not path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {path}")
         payload = torch.load(path, map_location=device, weights_only=True)
+        manifold = str(payload["manifold"])
         model = SudokuGyroModel(
             d_model=int(payload["d_model"]),
             layers_per_block=int(payload["layers_per_block"]),
             heads=int(payload["heads"]),
-            manifold=str(payload["manifold"]),  # type: ignore[arg-type]
+            manifold=manifold,  # type: ignore[arg-type]
         ).to(device)
         model.load_state_dict(payload["model_state_dict"])
         model.eval()
         models.append(model)
-        if meta_ref is None:
-            meta_ref = payload
-
-    assert meta_ref is not None
-    schedule_type = str(meta_ref.get("schedule_type", "linear"))
-    default_min = 0.20 if schedule_type == "linear" else 0.002
-    default_max = 1.00 if schedule_type == "linear" else 80.0
-    schedule = NoiseBandSchedule(
-        num_blocks=len(models),
-        overlap=float(meta_ref.get("overlap", 0.1)),
-        sigma_min=float(meta_ref.get("sigma_min", default_min)),
-        sigma_max=float(meta_ref.get("sigma_max", default_max)),
-        schedule_type=schedule_type,
-    )
-    return models, schedule, str(meta_ref["manifold"])
+    return models, manifold
 
 
 @torch.no_grad()
-def _denoise_once(
+def _unmask_once(
     models: list[SudokuGyroModel],
-    schedule: NoiseBandSchedule,
-    manifold: str,
     x: torch.Tensor,
     clue_mask: torch.Tensor,
     num_steps: int,
     generator: torch.Generator,
+    gumbel_temp: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run K-step flow/geodesic denoising in 9D latent space from t=t_max to t=t_min."""
+    """Iteratively unmask blank cells with persistent relay state ``h`` and ``prev_probs``."""
     device = x.device
     bsz = x.size(0)
-    d_latent = models[0].d_latent
     k_steps = max(num_steps, 1)
+    num_blocks = len(models)
 
-    init_noise = torch.randn(
-        (bsz, 81, d_latent), generator=generator, device="cpu", dtype=torch.float32
-    ).to(device)
-    init_noise = l2_norm(init_noise, dim=-1)
+    tokens = x.clone()  # clues are 1..9, blanks are 0 ([MASK])
+    h_state: torch.Tensor | None = None
+    prev_probs: torch.Tensor | None = None
+    clue_oh = F.one_hot((x.clamp_min(1) - 1).long(), num_classes=9).float()
+    total_blanks = (~clue_mask).sum(dim=-1)  # (B,)
+    last_log_probs: torch.Tensor | None = None
 
-    z_t = init_noise
-    last_logits: torch.Tensor | None = None
+    for step_idx in range(k_steps):
+        masked_now = (tokens == 0) & (~clue_mask)
+        frac_masked = masked_now.sum(dim=-1).float() / total_blanks.clamp_min(1).float()
 
-    if schedule.schedule_type == "linear":
-        ts = torch.linspace(
-            schedule.sigma_max,
-            schedule.sigma_min,
-            steps=k_steps + 1,
-            device=device,
-            dtype=torch.float32,
+        # Route to Block 1 while fraction masked > 0.50, else Block 0.
+        if num_blocks >= 2:
+            block_id = 1 if float(frac_masked.mean().item()) > 0.50 else 0
+        else:
+            block_id = 0
+        block_model = models[block_id]
+
+        logits, h_out = block_model(
+            tokens,
+            frac_masked,
+            clue_mask,
+            h_prev=h_state,
+            prev_probs=prev_probs,
         )
-        for step_idx in range(k_steps):
-            t_k = float(ts[step_idx].item())
-            t_next = float(ts[step_idx + 1].item())
-            block_id = _select_block_id(t_k, schedule)
-            block_model = models[block_id]
-            t_tensor = torch.full((bsz,), t_k, device=device, dtype=torch.float32)
+        h_state = h_out
+        probs = F.softmax(logits.float(), dim=-1)
+        prev_probs = torch.where(clue_mask.unsqueeze(-1), clue_oh, probs)
 
-            e_clue = block_model.embed_digits(x)
-            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_t)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        last_log_probs = log_probs
 
-            pred_e0, logits = block_model(z_t, t_tensor, clue_mask)
-            last_logits = logits
+        if gumbel_temp > 0.0:
+            u = torch.rand(
+                log_probs.shape, generator=generator, device="cpu", dtype=torch.float32
+            ).to(device)
+            gumbel = -torch.log(-torch.log(u.clamp(1e-7, 1.0 - 1e-7)))
+            scores = log_probs + gumbel_temp * gumbel
+        else:
+            scores = log_probs
 
-            # z_{t_{k+1}} = interp(e0_hat, z_{t_k}, t_{k+1} / t_k)
-            ratio = (t_next / t_k) if t_k > 0.0 else 0.0
-            if manifold == "hypersphere":
-                z_next = lerp_retract(pred_e0, z_t, ratio, dim=-1)
+        conf, argmax_idx = scores.max(dim=-1)
+        pred_digits = argmax_idx + 1  # 1..9
+
+        is_final = step_idx == k_steps - 1
+        frac_target = 0.0 if is_final else (1.0 - float(step_idx + 1) / float(k_steps))
+
+        for i in range(bsz):
+            m_idx = torch.nonzero(masked_now[i], as_tuple=False).squeeze(-1)
+            if m_idx.numel() == 0:
+                continue
+            if is_final:
+                tokens[i, m_idx] = pred_digits[i, m_idx]
             else:
-                z_next = (1.0 - ratio) * pred_e0 + ratio * z_t
+                target_rem = int(round(float(total_blanks[i].item()) * frac_target))
+                n_unmask = int(m_idx.numel()) - target_rem
+                if n_unmask <= 0:
+                    continue
+                n_unmask = min(n_unmask, int(m_idx.numel()))
+                top_local = torch.topk(conf[i, m_idx], k=n_unmask).indices
+                chosen = m_idx[top_local]
+                tokens[i, chosen] = pred_digits[i, chosen]
 
-            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_next)
-    else:
-        sigmas = torch.exp(
-            torch.linspace(
-                math.log(schedule.sigma_max),
-                math.log(schedule.sigma_min),
-                steps=k_steps,
-                device=device,
-                dtype=torch.float32,
-            )
-        )
-        for step_idx in range(len(sigmas)):
-            sigma_val = float(sigmas[step_idx].item())
-            block_id = _select_block_id(sigma_val, schedule)
-            block_model = models[block_id]
-            sigma_t = torch.full((bsz,), sigma_val, device=device, dtype=torch.float32)
+        # Strictly clamp clue cells after every step.
+        tokens = torch.where(clue_mask, x, tokens)
 
-            e_clue = block_model.embed_digits(x)
-            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_t)
+    # Safety fallback if any cell remained 0 (e.g. edge cases).
+    assert last_log_probs is not None
+    fallback_digits = last_log_probs.argmax(dim=-1) + 1
+    tokens = torch.where(tokens == 0, fallback_digits, tokens)
+    tokens = torch.where(clue_mask, x, tokens)
 
-            pred_emb, logits = block_model(z_t, sigma_t, clue_mask)
-            last_logits = logits
-
-            if step_idx == len(sigmas) - 1:
-                step_frac = 1.0
-            else:
-                sigma_next = float(sigmas[step_idx + 1].item())
-                step_frac = max(0.05, min(1.0, 1.0 - sigma_next / max(sigma_val, 1e-8)))
-
-            if manifold == "hypersphere":
-                z_next = lerp_retract(z_t, pred_emb, step_frac, dim=-1)
-            else:
-                z_next = (1.0 - step_frac) * z_t + step_frac * pred_emb
-
-            z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, z_next)
-
-    assert last_logits is not None
-    log_probs = F.log_softmax(last_logits.float(), dim=-1)
-    max_lp, argmax_idx = log_probs.max(dim=-1)
-    pred_digits = argmax_idx + 1  # 1..9
-    pred_digits = torch.where(clue_mask, x, pred_digits)
-
+    chosen_lp = last_log_probs.gather(
+        dim=-1, index=(tokens - 1).clamp(0, 8).unsqueeze(-1)
+    ).squeeze(-1)
     non_clue = (~clue_mask).float()
-    denom = non_clue.sum(dim=-1).clamp_min(1.0)
-    confidence = (max_lp * non_clue).sum(dim=-1) / denom
-    return pred_digits, confidence
+    confidence = (chosen_lp * non_clue).sum(dim=-1) / non_clue.sum(dim=-1).clamp_min(1.0)
+    return tokens, confidence
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -229,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             for b in range(args.num_blocks)
         ]
 
-    models, schedule, manifold = _load_blocks(ckpt_paths, device)
+    models, manifold = _load_blocks(ckpt_paths, device)
     eval_ds = build_sudoku_dataset(
         split="test_hard",
         synthetic=args.synthetic,
@@ -255,14 +229,13 @@ def main(argv: list[str] | None = None) -> int:
         clue_mask = batch["clue_mask"].to(device)
         bsz = x.size(0)
 
-        # Multi-sample confidence voting: pick highest mean log-prob on blanks,
-        # preferring zero-violation solutions whenever found.
         best_pred: torch.Tensor | None = None
         best_score: list[tuple[int, float]] = [(-1, -1e30)] * bsz
 
-        for _ in range(max(1, args.num_samples)):
-            pred_s, conf_s = _denoise_once(
-                models, schedule, manifold, x, clue_mask, args.num_steps, gen
+        for s_idx in range(max(1, args.num_samples)):
+            temp = args.gumbel_temp if (args.num_samples > 1 and s_idx > 0) else 0.0
+            pred_s, conf_s = _unmask_once(
+                models, x, clue_mask, args.num_steps, gen, gumbel_temp=temp
             )
             if best_pred is None:
                 best_pred = pred_s.clone()
