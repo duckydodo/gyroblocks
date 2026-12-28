@@ -113,6 +113,7 @@ def _unmask_once(
     tokens = x.clone()  # clues are 1..9, blanks are 0 ([MASK])
     h_state: torch.Tensor | None = None
     prev_probs: torch.Tensor | None = None
+    prev_block_id: int | None = None
     clue_oh = F.one_hot((x.clamp_min(1) - 1).long(), num_classes=9).float()
     total_blanks = (~clue_mask).sum(dim=-1)  # (B,)
     last_log_probs: torch.Tensor | None = None
@@ -127,6 +128,11 @@ def _unmask_once(
         else:
             block_id = 0
         block_model = models[block_id]
+
+        # Reset relay state h on block handoff; keep tokens and prev_probs intact.
+        if block_id != prev_block_id:
+            h_state = None
+            prev_block_id = block_id
 
         logits, h_out = block_model(
             tokens,
