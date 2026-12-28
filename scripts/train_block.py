@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import math
 import os
 import random
 import sys
@@ -47,12 +48,58 @@ def atomic_save(payload: dict, path: Path) -> None:
 
 
 def select_amp_config(use_cuda: bool) -> tuple[torch.dtype, bool]:
-    """Return ``(autocast_dtype, use_grad_scaler)`` for CUDA/CPU execution."""
+    """Return ``(autocast_dtype, use_grad_scaler)`` preferring native BF16 over emulated BF16."""
     if not use_cuda:
         return torch.float32, False
-    if torch.cuda.is_bf16_supported():
+    try:
+        native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:
+        native_bf16 = torch.cuda.is_bf16_supported()
+    if native_bf16:
         return torch.bfloat16, False
     return torch.float16, True
+
+
+def compute_lr(
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    warmup_ratio: float = 0.05,
+    min_lr_ratio: float = 0.05,
+) -> float:
+    """Linear warmup (5% of steps) followed by cosine decay to ``min_lr_ratio * base_lr``."""
+    if total_steps <= 1:
+        return base_lr
+    warmup_steps = max(1, int(warmup_ratio * total_steps))
+    if step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    progress = min(max(progress, 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    min_lr = min_lr_ratio * base_lr
+    return min_lr + (base_lr - min_lr) * cosine
+
+
+def corrupt_input_digits(
+    y: torch.Tensor,
+    clue_mask: torch.Tensor,
+    corrupt_prob: float,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Replace ``corrupt_prob`` of blank cells with a random *wrong* digit in ``1..9``.
+
+    Clue cells and the clean loss target ``y`` are never modified.
+    """
+    if corrupt_prob <= 0.0:
+        return y
+    non_clue = ~clue_mask
+    u = torch.rand(y.shape, generator=generator, device="cpu").to(y.device)
+    corrupt_mask = non_clue & (u < corrupt_prob)
+    if not corrupt_mask.any():
+        return y
+    offset = torch.randint(1, 9, y.shape, generator=generator, device="cpu").to(y.device)
+    wrong = ((y - 1 + offset) % 9) + 1
+    return torch.where(corrupt_mask, wrong, y)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -86,7 +133,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--steps", type=int, default=10, help="Training steps.")
     parser.add_argument("--batch_size", type=int, default=16, help="Batch size.")
-    parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
+    parser.add_argument("--lr", type=float, default=1e-3, help="Peak learning rate.")
     parser.add_argument("--d_model", type=int, default=256, help="Model hidden dim.")
     parser.add_argument(
         "--layers_per_block", type=int, default=4, help="GyroBlocks per noise-band model."
@@ -95,6 +142,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval_slice", type=int, default=200, help="Eval slice size.")
     parser.add_argument(
         "--ce_weight", type=float, default=1.0, help="Weight on auxiliary digit CE loss."
+    )
+    parser.add_argument(
+        "--t_min", type=float, default=0.20, help="Min flow time for Sudoku schedule."
+    )
+    parser.add_argument(
+        "--t_max", type=float, default=1.00, help="Max flow time for Sudoku schedule."
+    )
+    parser.add_argument(
+        "--corrupt_prob",
+        type=float,
+        default=0.15,
+        help="Prob. of replacing a blank cell's clean input digit with a wrong digit.",
     )
     parser.add_argument("--seq_len", type=int, default=16, help="Seq len (synthetic task).")
     parser.add_argument("--in_dim", type=int, default=32, help="Input dim (synthetic task).")
@@ -130,8 +189,8 @@ def main(argv: list[str] | None = None) -> int:
         schedule = NoiseBandSchedule(
             num_blocks=args.num_blocks,
             overlap=args.overlap,
-            sigma_min=0.0,
-            sigma_max=1.0,
+            sigma_min=args.t_min,
+            sigma_max=args.t_max,
             schedule_type="linear",
         )
     else:
@@ -202,12 +261,17 @@ def main(argv: list[str] | None = None) -> int:
         f"manifold={args.manifold} device={device} amp={amp_dtype} "
         f"scaler={use_scaler} steps={steps} d_model={d_model} "
         f"layers={layers_per_block} heads={heads} "
-        f"sigma_band=[{band.sigma_low:.4f}, {band.sigma_high:.4f}]"
+        f"corrupt_prob={args.corrupt_prob} "
+        f"band=[{band.sigma_low:.4f}, {band.sigma_high:.4f}]"
     )
 
     model.train()
     for step in range(steps):
         t0 = time.perf_counter()
+        cur_lr = compute_lr(step, steps, args.lr)
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
+
         optimizer.zero_grad(set_to_none=True)
 
         if args.task == "sudoku":
@@ -220,12 +284,18 @@ def main(argv: list[str] | None = None) -> int:
                 device
             )
 
+            # Conflict-correction training: corrupt input digits only, never targets.
+            y_in = corrupt_input_digits(
+                y, clue_mask, corrupt_prob=args.corrupt_prob, generator=gen
+            )
+
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
-                # Frozen orthonormal codebook embeddings (unit norm).
+                # Frozen 9D one-hot S^8 codebook embeddings (row 0 = zeros).
                 e0 = model.embed_digits(y)  # type: ignore[attr-defined]
+                e0_in = model.embed_digits(y_in)  # type: ignore[attr-defined]
                 e_clue = model.embed_digits(x)  # type: ignore[attr-defined]
-                eps = l2_norm(torch.randn_like(e0), dim=-1)
-                noisy_e = corrupt_state(e0, eps, t_flow, manifold=args.manifold, dim=-1)
+                eps = l2_norm(torch.randn_like(e0_in), dim=-1)
+                noisy_e = corrupt_state(e0_in, eps, t_flow, manifold=args.manifold, dim=-1)
                 # Keep clue cells strictly uncorrupted.
                 z_t = torch.where(clue_mask.unsqueeze(-1), e_clue, noisy_e)
 
@@ -234,7 +304,6 @@ def main(argv: list[str] | None = None) -> int:
 
                 if non_clue.any():
                     if args.manifold == "hypersphere":
-                        # Cosine distance in FP32 on unit-sphere embeddings.
                         cos_sim = (pred_emb.float() * e0.float()).sum(dim=-1)
                         denoise_loss = (1.0 - cos_sim)[non_clue].mean()
                     else:
@@ -283,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         losses.append(loss_val)
         print(
             f"[block {args.block_id}/{args.num_blocks} | {args.manifold}] "
-            f"step {step + 1}/{steps} | loss={loss_val:.6f}{extra_log} | "
+            f"step {step + 1}/{steps} | lr={cur_lr:.2e} | loss={loss_val:.6f}{extra_log} | "
             f"time={dt_ms:.1f}ms | peak_vram={vram_mb:.1f}MB"
         )
 
@@ -293,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
         {
             "task": args.task,
             "schedule_type": schedule.schedule_type,
+            "d_latent": 9 if args.task == "sudoku" else in_dim,
+            "corrupt_prob": args.corrupt_prob if args.task == "sudoku" else 0.0,
             "block_id": args.block_id,
             "num_blocks": args.num_blocks,
             "overlap": args.overlap,

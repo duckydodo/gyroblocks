@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="hypersphere",
     )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--num_steps", type=int, default=16, help="Denoising steps K.")
+    parser.add_argument("--num_steps", type=int, default=32, help="Denoising steps K.")
     parser.add_argument(
         "--num_samples",
         type=int,
@@ -71,7 +71,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _select_block_id(val: float, schedule: NoiseBandSchedule) -> int:
     """Select the block whose base interval owns ``val``."""
     if schedule.schedule_type == "linear":
-        q = min(max(val, 0.0), 1.0 - 1e-12)
+        span = max(schedule.sigma_max - schedule.sigma_min, 1e-12)
+        q = min(max((val - schedule.sigma_min) / span, 0.0), 1.0 - 1e-12)
         return min(schedule.num_blocks - 1, int(q * schedule.num_blocks))
     log_min = math.log(schedule.sigma_min)
     log_max = math.log(schedule.sigma_max)
@@ -103,8 +104,8 @@ def _load_blocks(
 
     assert meta_ref is not None
     schedule_type = str(meta_ref.get("schedule_type", "linear"))
-    default_min = 0.0 if schedule_type == "linear" else 0.002
-    default_max = 1.0 if schedule_type == "linear" else 80.0
+    default_min = 0.20 if schedule_type == "linear" else 0.002
+    default_max = 1.00 if schedule_type == "linear" else 80.0
     schedule = NoiseBandSchedule(
         num_blocks=len(models),
         overlap=float(meta_ref.get("overlap", 0.1)),
@@ -125,14 +126,14 @@ def _denoise_once(
     num_steps: int,
     generator: torch.Generator,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run K-step flow/geodesic denoising from t=1.0 to t=0.0, clamping clues."""
+    """Run K-step flow/geodesic denoising in 9D latent space from t=t_max to t=t_min."""
     device = x.device
     bsz = x.size(0)
-    d_model = models[0].d_model
+    d_latent = models[0].d_latent
     k_steps = max(num_steps, 1)
 
     init_noise = torch.randn(
-        (bsz, 81, d_model), generator=generator, device="cpu", dtype=torch.float32
+        (bsz, 81, d_latent), generator=generator, device="cpu", dtype=torch.float32
     ).to(device)
     init_noise = l2_norm(init_noise, dim=-1)
 
@@ -140,7 +141,13 @@ def _denoise_once(
     last_logits: torch.Tensor | None = None
 
     if schedule.schedule_type == "linear":
-        ts = torch.linspace(1.0, 0.0, steps=k_steps + 1, device=device, dtype=torch.float32)
+        ts = torch.linspace(
+            schedule.sigma_max,
+            schedule.sigma_min,
+            steps=k_steps + 1,
+            device=device,
+            dtype=torch.float32,
+        )
         for step_idx in range(k_steps):
             t_k = float(ts[step_idx].item())
             t_next = float(ts[step_idx + 1].item())

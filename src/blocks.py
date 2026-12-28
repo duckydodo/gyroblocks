@@ -285,11 +285,12 @@ class GyroDiffusionModel(nn.Module):
 
 
 class SudokuGyroModel(nn.Module):
-    """81-cell Sudoku diffusion block conditioned on noise level sigma.
+    """81-cell Sudoku diffusion block conditioned on noise level t.
 
-    Returns ``(pred_emb, digit_logits)`` where ``pred_emb`` predicts the clean
-    target digit embedding ``e0`` and ``digit_logits`` has shape ``(B, 81, 9)``
-    corresponding to digits ``1..9``.
+    Diffuses a 9D latent state on S^8 (one-hot unit vectors for digits 1..9,
+    zero vector for blank 0) while keeping the internal Transformer trunk at
+    ``d_model``. Returns ``(pred_emb, digit_logits)`` of shapes ``(B, 81, 9)``
+    and ``(B, 81, 9)``.
     """
 
     def __init__(
@@ -307,21 +308,17 @@ class SudokuGyroModel(nn.Module):
             raise ValueError(
                 f"manifold must be 'euclidean' or 'hypersphere', got {manifold!r}"
             )
-        if d_model < 10:
-            raise ValueError(
-                f"d_model must be >= 10 for orthonormal 10-digit codebook, got {d_model}"
-            )
+        self.d_latent = 9
         self.d_model = d_model
         self.layers_per_block = layers_per_block
         self.heads = heads
         self.manifold = manifold
         self.eps = eps
 
-        # Deterministic frozen orthonormal codebook shared across all blocks & manifolds.
-        gen = torch.Generator(device="cpu").manual_seed(0)
-        raw = torch.randn(d_model, 10, generator=gen, dtype=torch.float32)
-        q, _ = torch.linalg.qr(raw, mode="reduced")
-        codebook = q.T.contiguous()  # (10, d_model), rows mutually orthogonal unit vectors
+        # Deterministic frozen 9D one-hot codebook on S^8: row 0 is blank (zeros),
+        # rows 1..9 are mutually orthogonal unit basis vectors.
+        codebook = torch.zeros(10, self.d_latent, dtype=torch.float32)
+        codebook[1:] = torch.eye(self.d_latent, dtype=torch.float32)
         self.register_buffer("digit_codebook", codebook)
 
         # Learned 2D Sudoku structural embeddings summed with cell position embedding.
@@ -337,7 +334,7 @@ class SudokuGyroModel(nn.Module):
         self.register_buffer("box_ids", box_ids, persistent=False)
 
         self.clue_type_emb = nn.Embedding(2, d_model)
-        self.in_proj = nn.Linear(d_model, d_model)
+        self.in_proj = nn.Linear(self.d_latent, d_model)
         self.sigma_embed = TimestepEmbedder(d_model)
         self.blocks = nn.ModuleList(
             [
@@ -353,11 +350,11 @@ class SudokuGyroModel(nn.Module):
             ]
         )
         self.out_norm = RMSNorm(d_model, eps=eps) if manifold == "euclidean" else None
-        self.denoise_head = nn.Linear(d_model, d_model)
+        self.denoise_head = nn.Linear(d_model, self.d_latent)
         self.digit_head = nn.Linear(d_model, 9)
 
     def embed_digits(self, digits: torch.Tensor) -> torch.Tensor:
-        """Look up unit-norm vectors from the frozen orthonormal codebook."""
+        """Look up 9D one-hot S^8 vectors (zeros for blank 0) from frozen codebook."""
         return F.embedding(digits, self.digit_codebook)
 
     def forward(

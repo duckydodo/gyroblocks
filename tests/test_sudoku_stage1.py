@@ -27,6 +27,9 @@ from src.geometry import corrupt_state, l2_norm  # noqa: E402
 from src.schedule import NoiseBandSchedule  # noqa: E402
 
 
+from scripts.train_block import compute_lr, corrupt_input_digits  # noqa: E402
+
+
 def test_frozen_orthonormal_codebook_shared_across_models() -> None:
     torch.manual_seed(11)
     m_euc = SudokuGyroModel(d_model=64, layers_per_block=1, heads=4, manifold="euclidean")
@@ -35,14 +38,17 @@ def test_frozen_orthonormal_codebook_shared_across_models() -> None:
 
     cb1 = m_euc.digit_codebook
     cb2 = m_hyp.digit_codebook
-    assert cb1.shape == (10, 64)
+    assert m_euc.d_latent == 9
+    assert cb1.shape == (10, 9)
     assert not cb1.requires_grad
     assert not cb2.requires_grad
     assert torch.equal(cb1, cb2)
 
-    gram = cb1 @ cb1.T
-    eye = torch.eye(10, dtype=gram.dtype)
-    assert torch.allclose(gram, eye, atol=1e-5)
+    # Row 0 (blank) is zero vector; rows 1..9 are orthonormal one-hot vectors on S^8.
+    assert torch.all(cb1[0] == 0.0)
+    gram = cb1[1:] @ cb1[1:].T
+    eye = torch.eye(9, dtype=gram.dtype)
+    assert torch.allclose(gram, eye, atol=1e-6)
 
 
 @pytest.mark.parametrize("manifold", ["euclidean", "hypersphere"])
@@ -50,6 +56,7 @@ def test_corrupt_state_endpoints_and_linear_schedule(manifold: str) -> None:
     model = SudokuGyroModel(d_model=32, layers_per_block=1, heads=4, manifold=manifold)
     digits = torch.randint(1, 10, (2, 81))
     e0 = model.embed_digits(digits)
+    assert e0.shape == (2, 81, 9)
     eps = l2_norm(torch.randn_like(e0), dim=-1)
 
     z0 = corrupt_state(e0, eps, 0.0, manifold=manifold)
@@ -59,14 +66,37 @@ def test_corrupt_state_endpoints_and_linear_schedule(manifold: str) -> None:
     assert torch.all((z1.norm(dim=-1) - 1.0).abs() < 1e-5)
 
     sched = NoiseBandSchedule(
-        num_blocks=2, overlap=0.1, sigma_min=0.0, sigma_max=1.0, schedule_type="linear"
+        num_blocks=2, overlap=0.1, sigma_min=0.20, sigma_max=1.00, schedule_type="linear"
     )
     b0 = sched.get_band(0)
     b1 = sched.get_band(1)
-    assert b0.sigma_low == pytest.approx(0.0, abs=1e-6)
-    assert b0.sigma_high == pytest.approx(0.6, abs=1e-6)
-    assert b1.sigma_low == pytest.approx(0.4, abs=1e-6)
-    assert b1.sigma_high == pytest.approx(1.0, abs=1e-6)
+    assert b0.sigma_low == pytest.approx(0.20, abs=1e-6)
+    assert b0.sigma_high == pytest.approx(0.68, abs=1e-6)
+    assert b1.sigma_low == pytest.approx(0.52, abs=1e-6)
+    assert b1.sigma_high == pytest.approx(1.00, abs=1e-6)
+
+
+def test_corrupt_input_digits_and_lr_schedule() -> None:
+    ds = build_sudoku_dataset(split="train", synthetic=True, augment=False, max_samples=4, seed=5)
+    y = torch.stack([ds[i]["y"] for i in range(4)])
+    clue_mask = torch.stack([ds[i]["clue_mask"] for i in range(4)])
+    y_orig = y.clone()
+
+    gen = torch.Generator().manual_seed(123)
+    y_in = corrupt_input_digits(y, clue_mask, corrupt_prob=0.5, generator=gen)
+
+    # Target y is never mutated and clue cells are never corrupted.
+    assert torch.equal(y, y_orig)
+    assert torch.equal(y_in[clue_mask], y[clue_mask])
+    # All corrupted blank cells are valid wrong digits in 1..9.
+    changed = (~clue_mask) & (y_in != y)
+    assert changed.any()
+    assert torch.all((y_in[changed] >= 1) & (y_in[changed] <= 9))
+
+    # Warmup + cosine decay checks.
+    assert compute_lr(0, 100, 1e-3) == pytest.approx(2e-4, rel=1e-6)
+    assert compute_lr(4, 100, 1e-3) == pytest.approx(1e-3, rel=1e-6)
+    assert compute_lr(100, 100, 1e-3) == pytest.approx(5e-5, rel=1e-6)
 
 
 def test_symmetry_augmentation_preserves_validity_and_clues() -> None:
