@@ -19,7 +19,7 @@ Early Milestone 2.6 runs used a **9D $S^8$ continuous latent diffusion** formula
 
 ## 4-Row Iso-Parameter Ablation (Sudoku-Extreme `test_hard`, $N=200$)
 
-All runs: `seed=42`, `steps=12,000`, `batch_size=128`, `lr=5e-4` (5% warmup + cosine decay to `0.05 * lr`), `d_model=256`, `layers_per_block=4`, `heads=8`, `K=32`, `overlap=0.05`, `corrupt_prob=0.10`, native T4 FP16 autocast (`5,975,561` params/block). Measured directly from `gyroblocks.log`, `gyroblocks(1).log`, and `gyroblocks(2).log`.
+All runs: `seed=42`, `steps=12,000`, `batch_size=128`, `lr=5e-4` (5% warmup + cosine decay to `0.05 * lr`), `d_model=256`, `layers_per_block=4`, `heads=8`, `K=32`, `overlap=0.05`, `corrupt_prob=0.10`, native T4 FP16 autocast (`5,975,561` params/block, logged directly on `hamilton` and `hurwitz`; `euclidean`/`hypersphere` match structurally). `B0 Loss` / `B1 Loss` are single-batch training losses at step 12,000 (not smoothed validation losses). Measured directly from `gyroblocks.log`, `gyroblocks(1).log`, and `gyroblocks(2).log`.
 
 | Manifold | $S$ | Cell Acc | Blank Acc | Exact `81/81` | Viol Rate | Mean Viol | B0 Loss | B1 Loss | Avg Step Time (B0 / B1) | Peak VRAM | Wall-Clock (Train+Eval) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -49,8 +49,9 @@ All runs: `seed=42`, `steps=12,000`, `batch_size=128`, `lr=5e-4` (5% warmup + co
 ## Reproducibility
 
 ### Local CPU Verification
+Run in a standard Python + PyTorch environment (`pip install --index-url https://download.pytorch.org/whl/cpu torch pytest`):
 ```bash
-/home/chitta/.conda/envs/edge-bench/bin/pytest -q
+pytest -q
 ```
 
 ### Kaggle 2× T4 Parallel Run (GitHub-First)
