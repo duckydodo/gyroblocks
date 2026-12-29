@@ -16,8 +16,9 @@ from src.geometry import (
     normalize_quaternions,
     proj_tangent,
 )
+from src.quant_hurwitz import HurwitzLinear
 
-Manifold = Literal["euclidean", "hypersphere", "hamilton"]
+Manifold = Literal["euclidean", "hypersphere", "hamilton", "hurwitz"]
 
 
 class RMSNorm(nn.Module):
@@ -65,13 +66,25 @@ class TimestepEmbedder(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU feed-forward network (kept for Stage 1)."""
+    """SwiGLU feed-forward network (optionally quantized via Hurwitz 2T shells)."""
 
-    def __init__(self, dim: int, hidden_dim: int, dropout: float = 0.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        dropout: float = 0.0,
+        use_hurwitz: bool = False,
+        shells: int = 2,
+    ) -> None:
         super().__init__()
-        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
-        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
-        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+        if use_hurwitz:
+            self.w_gate: nn.Module = HurwitzLinear(dim, hidden_dim, bias=False, shells=shells)
+            self.w_up: nn.Module = HurwitzLinear(dim, hidden_dim, bias=False, shells=shells)
+            self.w_down: nn.Module = HurwitzLinear(hidden_dim, dim, bias=False, shells=shells)
+        else:
+            self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+            self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+            self.w_down = nn.Linear(hidden_dim, dim, bias=False)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -114,7 +127,7 @@ class HamiltonGatedFFN(nn.Module):
 
 
 class MultiHeadSelfAttention(nn.Module):
-    """Multi-head self-attention with optional hyperspherical QK normalization."""
+    """Multi-head self-attention with optional hyperspherical QK normalization and Hurwitz 2T QAT."""
 
     def __init__(
         self,
@@ -134,8 +147,12 @@ class MultiHeadSelfAttention(nn.Module):
         self.dropout = dropout
         self.eps = eps
 
-        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
-        self.proj = nn.Linear(dim, dim, bias=False)
+        if manifold == "hurwitz":
+            self.qkv: nn.Module = HurwitzLinear(dim, 3 * dim, bias=False, shells=2, eps=eps)
+            self.proj: nn.Module = HurwitzLinear(dim, dim, bias=False, shells=2, eps=eps)
+        else:
+            self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+            self.proj = nn.Linear(dim, dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, t, c = x.shape
@@ -145,7 +162,7 @@ class MultiHeadSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        if self.manifold in ("hypersphere", "hamilton"):
+        if self.manifold in ("hypersphere", "hamilton", "hurwitz"):
             q = l2_norm(q, dim=-1, eps=self.eps)
             k = l2_norm(k, dim=-1, eps=self.eps)
             scale = math.sqrt(self.head_dim)
@@ -179,6 +196,7 @@ class GyroBlock(nn.Module):
     - ``manifold="euclidean"``: RMSNorm + AdaLN-Zero residual + SwiGLU.
     - ``manifold="hypersphere"``: FP32 L2 norm + tangent proj + LERP retraction + SwiGLU.
     - ``manifold="hamilton"``: FP32 L2 norm + tangent proj + LERP retraction + (S^3)^C Hamilton FFN.
+    - ``manifold="hurwitz"``: hyperspherical geometry + Hurwitz 2T 2.29-bit linear weights (QAT + STE).
     """
 
     def __init__(
@@ -191,17 +209,18 @@ class GyroBlock(nn.Module):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
-        if manifold not in ("euclidean", "hypersphere", "hamilton"):
+        if manifold not in ("euclidean", "hypersphere", "hamilton", "hurwitz"):
             raise ValueError(
-                f"manifold must be 'euclidean', 'hypersphere', or 'hamilton', got {manifold!r}"
+                "manifold must be 'euclidean', 'hypersphere', 'hamilton', or 'hurwitz', "
+                f"got {manifold!r}"
             )
         self.dim = dim
         self.manifold = manifold
         self.eps = eps
-        self._is_spherical = manifold in ("hypersphere", "hamilton")
+        self._is_spherical = manifold in ("hypersphere", "hamilton", "hurwitz")
 
         hidden_dim = int(dim * mlp_ratio)
-        # Multiple of 8 guarantees divisibility by 4 for Hamilton quaternions and tensor cores.
+        # Multiple of 8 guarantees divisibility by 4 for Hamilton/Hurwitz quaternions and tensor cores.
         hidden_dim = max(8, ((hidden_dim + 7) // 8) * 8)
 
         if manifold == "euclidean":
@@ -222,7 +241,13 @@ class GyroBlock(nn.Module):
                 dim=dim, hidden_dim=hidden_dim, dropout=dropout, eps=eps
             )
         else:
-            self.mlp = SwiGLU(dim=dim, hidden_dim=hidden_dim, dropout=dropout)
+            self.mlp = SwiGLU(
+                dim=dim,
+                hidden_dim=hidden_dim,
+                dropout=dropout,
+                use_hurwitz=(manifold == "hurwitz"),
+                shells=2,
+            )
 
         # AdaLN modulation: 6 vectors (shift, scale, gate) for attn & mlp.
         self.ada_ln = nn.Sequential(
@@ -297,7 +322,7 @@ class GyroDiffusionModel(nn.Module):
         super().__init__()
         self.manifold = manifold
         self.eps = eps
-        self._is_spherical = manifold in ("hypersphere", "hamilton")
+        self._is_spherical = manifold in ("hypersphere", "hamilton", "hurwitz")
 
         self.in_proj = nn.Linear(in_dim, dim)
         self.sigma_embed = TimestepEmbedder(dim)
@@ -355,16 +380,17 @@ class SudokuGyroModel(nn.Module):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
-        if manifold not in ("euclidean", "hypersphere", "hamilton"):
+        if manifold not in ("euclidean", "hypersphere", "hamilton", "hurwitz"):
             raise ValueError(
-                f"manifold must be 'euclidean', 'hypersphere', or 'hamilton', got {manifold!r}"
+                "manifold must be 'euclidean', 'hypersphere', 'hamilton', or 'hurwitz', "
+                f"got {manifold!r}"
             )
         self.d_model = d_model
         self.layers_per_block = layers_per_block
         self.heads = heads
         self.manifold = manifold
         self.eps = eps
-        self._is_spherical = manifold in ("hypersphere", "hamilton")
+        self._is_spherical = manifold in ("hypersphere", "hamilton", "hurwitz")
 
         # Discrete board token embedding (0 = [MASK], 1..9 = digits).
         self.digit_emb = nn.Embedding(10, d_model)

@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.blocks import GyroDiffusionModel, SudokuGyroModel  # noqa: E402
 from src.data_sudoku import build_sudoku_dataset  # noqa: E402
+from src.quant_hurwitz import HurwitzLinear  # noqa: E402
 from src.schedule import NoiseBandSchedule  # noqa: E402
 
 
@@ -120,7 +121,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--manifold",
-        choices=["euclidean", "hypersphere", "hamilton"],
+        choices=["euclidean", "hypersphere", "hamilton", "hurwitz"],
         default="hypersphere",
         help="Block manifold geometry.",
     )
@@ -265,11 +266,18 @@ def main(argv: list[str] | None = None) -> int:
     gen = torch.Generator(device="cpu").manual_seed(args.seed)
     losses: list[float] = []
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    hurwitz_layers = [m for m in model.modules() if isinstance(m, HurwitzLinear)]
+    quant_params = sum(m.weight.numel() for m in hurwitz_layers)
+    quant_info = (
+        f" quant_params={quant_params:,} ({hurwitz_layers[0].effective_bpw():.2f} bpw)"
+        if hurwitz_layers
+        else ""
+    )
 
     print(
         f"Starting task={args.task} block={args.block_id}/{args.num_blocks} "
-        f"manifold={args.manifold} params={num_params:,} device={device} amp={amp_dtype} "
-        f"scaler={use_scaler} steps={steps} d_model={d_model} "
+        f"manifold={args.manifold} params={num_params:,}{quant_info} device={device} "
+        f"amp={amp_dtype} scaler={use_scaler} steps={steps} d_model={d_model} "
         f"layers={layers_per_block} heads={heads} overlap={overlap} "
         f"corrupt_prob={args.corrupt_prob} "
         f"band=[{band.sigma_low:.4f}, {band.sigma_high:.4f}]"

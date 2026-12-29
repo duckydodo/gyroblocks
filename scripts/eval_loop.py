@@ -40,7 +40,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num_blocks", type=int, default=2)
     parser.add_argument(
         "--manifold",
-        choices=["euclidean", "hypersphere", "hamilton"],
+        choices=["euclidean", "hypersphere", "hamilton", "hurwitz"],
         default="hypersphere",
     )
     parser.add_argument("--seed", type=int, default=42)
